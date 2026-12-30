@@ -45,6 +45,9 @@ final class ViewApplier
         return $this->db->transaction(function () use ($views): array {
             $this->db->statement("SET LOCAL lock_timeout = '{$this->lockTimeout}'");
             $this->db->statement('SET LOCAL search_path = pg_catalog, pg_temp');
+            // De una en una: si no, una app con vistas más viejas leería las revisiones antes de que
+            // otra confirme las suyas, y después las pisaría.
+            $this->db->statement("SELECT pg_advisory_xact_lock(hashtext('".self::MARKER."'))");
 
             $existing = $this->existing();
             $applied = [];

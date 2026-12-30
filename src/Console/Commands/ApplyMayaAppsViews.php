@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Maya\Platform\Console\Commands;
 
+use Illuminate\Console\Attributes\Description;
+use Illuminate\Console\Attributes\Signature;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
 use Maya\Platform\Views\InvalidViewFile;
@@ -18,15 +20,13 @@ use Maya\Platform\Views\ViewDefinition;
  * (`database/views/*.sql`), conectando como `maya_apps_views` (conexión `maya_apps`, ver
  * config/maya-views.php). Lo lanza el Job `views` del chart maya-common antes de `migrate`.
  */
+#[Signature('maya:views
+    {--path= : Directorio de las vistas de la app (por defecto database/views)}
+    {--connection= : Conexión de BD (por defecto maya-views.connection, «maya_apps»)}
+    {--dry-run : Valida los ficheros y muestra el SQL sin conectar}')]
+#[Description('Crea o actualiza las vistas de lectura de la app en maya_apps de maya_erp (D17)')]
 class ApplyMayaAppsViews extends Command
 {
-    protected $signature = 'maya:views
-        {--path= : Directorio de las vistas de la app (por defecto database/views)}
-        {--connection= : Conexión de BD (por defecto maya-views.connection, «maya_apps»)}
-        {--dry-run : Valida los ficheros y muestra el SQL sin conectar}';
-
-    protected $description = 'Crea o actualiza las vistas de lectura de la app en maya_apps de maya_erp (D17)';
-
     public function handle(): int
     {
         try {
@@ -92,8 +92,12 @@ class ApplyMayaAppsViews extends Command
     private function views(): array
     {
         $common = MayaAppsViews::fromDirectory(MayaAppsViews::commonPath(), MayaAppsViews::COMMON_OWNER);
-        $path = (string) ($this->option('path') ?: config('maya-views.path') ?: database_path('views'));
-        $app = MayaAppsViews::fromDirectory($path, $this->owner());
+        $path = (string) ($this->option('path') ?: config('maya-views.path'));
+        if ($path !== '' && ! is_dir($path)) {
+            throw new InvalidViewFile("No existe el directorio de vistas {$path}.");
+        }
+        // Una app sin vistas propias no tiene database/views.
+        $app = MayaAppsViews::fromDirectory($path ?: database_path('views'), $this->owner());
 
         $commonNames = array_map(static fn (ViewDefinition $v): string => $v->name, $common);
         foreach ($app as $view) {

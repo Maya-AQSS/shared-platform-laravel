@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Maya\Platform\Support;
 
+use Illuminate\Database\Connection;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -22,46 +23,43 @@ use Illuminate\Support\Facades\DB;
  */
 final class FdwTeardown
 {
-    public static function dropAllInPublicSchema(): void
+    public static function dropAllInPublicSchema(?string $connection = null): void
     {
-        if (DB::connection()->getDriverName() !== 'pgsql') {
+        $db = DB::connection($connection);
+
+        if ($db->getDriverName() !== 'pgsql') {
             return;
         }
 
         // Foreign tables primero (CASCADE arrastra las vistas que dependen de
         // ellas); luego cualquier vista restante.
-        foreach (self::foreignTables() as $name) {
-            DB::statement('DROP FOREIGN TABLE IF EXISTS "'.$name.'" CASCADE');
+        foreach (self::names($db, 'foreign_tables', 'foreign_table_schema', 'foreign_table_name') as $name) {
+            $db->statement('DROP FOREIGN TABLE IF EXISTS "'.$name.'" CASCADE');
         }
 
-        foreach (self::views() as $name) {
-            DB::statement('DROP VIEW IF EXISTS "'.$name.'" CASCADE');
+        foreach (self::names($db, 'views', 'table_schema', 'table_name') as $name) {
+            $db->statement('DROP VIEW IF EXISTS "'.$name.'" CASCADE');
         }
     }
 
     /**
+     * Relaciones de `public`, salvo las de una extensión: PostgreSQL no deja borrarlas por
+     * separado (p. ej. las vistas de pg_stat_statements).
+     *
      * @return list<string>
      */
-    private static function foreignTables(): array
+    private static function names(Connection $db, string $catalog, string $schemaColumn, string $nameColumn): array
     {
-        return array_map(
-            static fn (object $r): string => (string) $r->foreign_table_name,
-            DB::select(
-                "SELECT foreign_table_name FROM information_schema.foreign_tables WHERE foreign_table_schema = 'public'"
-            )
-        );
-    }
-
-    /**
-     * @return list<string>
-     */
-    private static function views(): array
-    {
-        return array_map(
-            static fn (object $r): string => (string) $r->table_name,
-            DB::select(
-                "SELECT table_name FROM information_schema.views WHERE table_schema = 'public'"
-            )
-        );
+        return array_column($db->select("
+            SELECT r.{$nameColumn} AS name
+              FROM information_schema.{$catalog} r
+             WHERE r.{$schemaColumn} = 'public'
+               AND NOT EXISTS (
+                   SELECT 1 FROM pg_depend d
+                    WHERE d.classid = 'pg_class'::regclass
+                      AND d.deptype = 'e'
+                      AND d.objid = format('%I.%I', r.{$schemaColumn}, r.{$nameColumn})::regclass
+               )
+        "), 'name');
     }
 }

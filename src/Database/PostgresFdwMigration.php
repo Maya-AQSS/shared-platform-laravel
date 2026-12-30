@@ -3,6 +3,9 @@
 namespace Maya\Platform\Database;
 
 use Illuminate\Support\Facades\DB;
+use RuntimeException;
+use SensitiveParameter;
+use Throwable;
 
 /**
  * Utilidades compartidas entre migraciones que montan catálogo vía postgres_fdw.
@@ -13,24 +16,35 @@ use Illuminate\Support\Facades\DB;
 final class PostgresFdwMigration
 {
     /**
-     * Activa postgres_fdw. Retorna false si no hay permisos (misma semántica que las migraciones de catálogo).
+     * Activa postgres_fdw. Siempre devuelve true: si no se puede, lanza.
+     *
+     * Una migración que siguiera sin la extensión quedaría como aplicada con su transacción
+     * deshecha por PostgreSQL, y Laravel no volvería a ejecutarla.
+     *
+     * @throws RuntimeException si el usuario de la migración no puede crear la extensión
      */
     public static function ensurePostgresFdwExtension(?string $catalogLabel = null): bool
     {
         try {
             DB::statement('CREATE EXTENSION IF NOT EXISTS postgres_fdw');
-
-            return true;
-        } catch (\Throwable $e) {
+        } catch (Throwable $e) {
             $suffix = $catalogLabel !== null && $catalogLabel !== '' ? " ({$catalogLabel})" : '';
-            logger()->error('No permission for postgres_fdw'.$suffix);
 
-            return false;
+            throw new RuntimeException(
+                "Cannot activate postgres_fdw{$suffix}: a superuser has to run CREATE EXTENSION postgres_fdw in this database",
+                previous: $e,
+            );
         }
+
+        return true;
     }
 
     /**
-     * Crea servidor FDW y user mapping para CURRENT_USER (patrón users / teams).
+     * Crea servidor FDW y user mapping para CURRENT_USER (patrón users / teams), y los pone al día
+     * con la configuración si ya existían: así una contraseña o un host nuevos llegan al migrar.
+     *
+     * Solo el dueño del servidor puede cambiarlo. Si lo creó otro usuario (p. ej. el privilegiado
+     * de ensure-slot-resources.sh), servidor y mapping se dejan como están y se avisa si difieren.
      *
      * No usa `password_required 'false'`: en PostgreSQL solo un superusuario puede crear o modificar
      * mappings con esa opción; las migraciones suelen ejecutarse con el usuario de aplicación (p. ej. Docker).
@@ -41,63 +55,96 @@ final class PostgresFdwMigration
         string $port,
         string $database,
         string $username,
-        string $password,
+        #[SensitiveParameter] string $password,
     ): void {
-        $safeHost = self::escapeSqlLiteral($host);
-        $safePort = self::escapeSqlLiteral($port);
-        $safeDatabase = self::escapeSqlLiteral($database);
-        $safeUsername = self::escapeSqlLiteral($username);
-        $safePassword = self::escapeSqlLiteral($password);
+        $server = ['host' => $host, 'port' => $port, 'dbname' => $database];
+        $mapping = ['user' => $username, 'password' => $password];
 
-        // CREATE SERVER IF NOT EXISTS no actualiza opciones cuando el server
-        // ya existe. Si el slot fue creado con un host distinto (p.ej.
-        // 'maya_infra_postgres' antes del fix que apunta a 'maya-<slot>-postgres'),
-        // un re-migrate dejaría el FDW apuntando al host viejo y todos los
-        // endpoints que lo consulten devolverían 500 hasta correr el hotfix.
-        // Forzamos ALTER SERVER después del CREATE para que las opciones siempre
-        // queden alineadas con el .env actual, incluso en re-runs idempotentes.
-        DB::statement("
-            CREATE SERVER IF NOT EXISTS {$serverName}
-            FOREIGN DATA WRAPPER postgres_fdw
-            OPTIONS (host '{$safeHost}', port '{$safePort}', dbname '{$safeDatabase}')
-        ");
+        DB::statement(
+            "CREATE SERVER IF NOT EXISTS {$serverName} FOREIGN DATA WRAPPER postgres_fdw OPTIONS (".self::optionsSql($server).')'
+        );
+        self::userMappingStatement(
+            $serverName,
+            "CREATE USER MAPPING IF NOT EXISTS FOR CURRENT_USER SERVER {$serverName} OPTIONS (".self::optionsSql($mapping).')',
+        );
 
-        // ALTER SERVER OPTIONS (SET ...) requiere que la opción exista Y que
-        // current_user sea el owner del server. En el patrón típico, el server
-        // lo crea un user privilegiado (maya) vía ensure-slot-resources.sh
-        // ANTES de que las migraciones Laravel corran como user de aplicación
-        // (auth_user, audit_user, etc.). El user de app NO es owner, así que
-        // un ALTER SERVER directo aborta con "must be owner of foreign server".
-        //
-        // Solución: ejecutamos el ALTER dentro de un DO block que verifica el
-        // ownership y solo hace ALTER si current_user es el owner. Caso
-        // contrario, asume que el server fue creado correctamente por el user
-        // privilegiado y deja las opciones tal cual.
-        $safeServer = self::escapeSqlLiteral($serverName);
-        DB::statement("
-            DO \$\$
-            BEGIN
-                IF EXISTS (
-                    SELECT 1 FROM pg_foreign_server s
-                    JOIN pg_user u ON s.srvowner = u.usesysid
-                    WHERE s.srvname = '{$safeServer}'
-                      AND u.usename = current_user
-                ) THEN
-                    EXECUTE 'ALTER SERVER {$serverName} OPTIONS (SET host ''{$safeHost}'', SET port ''{$safePort}'', SET dbname ''{$safeDatabase}'')';
-                END IF;
-            END
-            \$\$
-        ");
+        $current = DB::selectOne("
+            SELECT pg_has_role(s.srvowner, 'USAGE') AS owned,
+                   (SELECT json_object_agg(option_name, option_value) FROM pg_options_to_table(s.srvoptions)) AS server,
+                   (SELECT json_object_agg(option_name, option_value) FROM pg_options_to_table(m.umoptions)) AS mapping
+              FROM pg_foreign_server s
+              LEFT JOIN pg_user_mappings m ON m.srvid = s.oid AND m.usename = current_user
+             WHERE s.srvname = ?
+        ", [$serverName]);
 
-        // USER MAPPING: CREATE IF NOT EXISTS solo crea si falta; el password
-        // normalmente no cambia entre runs. Si necesitas rotar credenciales
-        // sin re-crear el slot, usa hotfix-fdw-host.sh o dropFdwServerAndUserMapping
-        // seguido de createFdwServerWithUserMapping.
-        DB::statement("
-            CREATE USER MAPPING IF NOT EXISTS FOR CURRENT_USER
-            SERVER {$serverName}
-            OPTIONS (user '{$safeUsername}', password '{$safePassword}')
-        ");
+        if ($current === null) {
+            return; // migrate --pretend
+        }
+
+        $currentServer = json_decode($current->server ?? '{}', true);
+        $currentMapping = json_decode($current->mapping ?? '{}', true);
+        $serverChanges = array_diff_assoc($server, $currentServer);
+        $mappingChanges = array_diff_assoc($mapping, $currentMapping);
+
+        if (! $current->owned) {
+            if ($serverChanges !== [] || $mappingChanges !== []) {
+                logger()->warning("FDW: {$serverName} belongs to another role and was left as it is, but it does not match the configuration", [
+                    'options' => array_keys($serverChanges + $mappingChanges),
+                ]);
+            }
+
+            return;
+        }
+
+        if ($serverChanges !== []) {
+            DB::statement("ALTER SERVER {$serverName} OPTIONS (".self::optionsSql($serverChanges, $currentServer).')');
+        }
+
+        if ($mappingChanges !== []) {
+            self::userMappingStatement(
+                $serverName,
+                "ALTER USER MAPPING FOR CURRENT_USER SERVER {$serverName} OPTIONS (".self::optionsSql($mappingChanges, $currentMapping).')',
+            );
+        }
+    }
+
+    /**
+     * Opciones de un CREATE, o de un ALTER si se dan las actuales (SET las que existen, ADD las que no).
+     *
+     * @param  array<string, string>  $options
+     * @param  array<string, string>|null  $current
+     */
+    private static function optionsSql(array $options, ?array $current = null): string
+    {
+        $parts = [];
+
+        foreach ($options as $name => $value) {
+            $action = match (true) {
+                $current === null => '',
+                isset($current[$name]) => 'SET ',
+                default => 'ADD ',
+            };
+            $parts[] = $action.$name." '".self::escapeSqlLiteral($value)."'";
+        }
+
+        return implode(', ', $parts);
+    }
+
+    /**
+     * El SQL lleva la contraseña y la QueryException lo incluye en su mensaje: no se encadena, para
+     * que no acabe en los logs.
+     */
+    private static function userMappingStatement(string $serverName, #[SensitiveParameter] string $sql): void
+    {
+        try {
+            DB::statement($sql);
+        } catch (Throwable $e) {
+            throw new RuntimeException(sprintf(
+                'Cannot create or update the user mapping of %s (SQLSTATE %s). The SQL is omitted because it contains the password.',
+                $serverName,
+                $e->getCode(),
+            ));
+        }
     }
 
     /**
@@ -114,7 +161,7 @@ final class PostgresFdwMigration
      */
     public static function escapeSqlLiteral(string $value): string
     {
-        return addcslashes($value, "'\\");
+        return str_replace("'", "''", $value);
     }
 
     /**
@@ -195,9 +242,22 @@ final class PostgresFdwMigration
         }
 
         try {
-            DB::statement('REVOKE INSERT, UPDATE, DELETE ON '.$fdwTableName.' FROM "'.$appUser.'"');
-            DB::statement('GRANT SELECT ON '.$fdwTableName.' TO "'.$appUser.'"');
-        } catch (\Throwable $e) {
+            // Con savepoint: PostgreSQL deshace entera la transacción de la migración en cuanto falla
+            // una sentencia, aunque aquí se capture el error.
+            DB::transaction(static function () use ($fdwTableName, $appUser): void {
+                DB::statement('REVOKE INSERT, UPDATE, DELETE ON '.$fdwTableName.' FROM "'.$appUser.'"');
+                DB::statement('GRANT SELECT ON '.$fdwTableName.' TO "'.$appUser.'"');
+            });
+
+            // PostgreSQL no falla si el permiso le llega por otro lado: un grupo, PUBLIC o ser superusuario.
+            $canStillWrite = DB::selectOne(
+                "SELECT has_table_privilege(?, ?, 'INSERT, UPDATE, DELETE') AS allowed",
+                [$appUser, $fdwTableName],
+            )?->allowed;
+            if ($canStillWrite === true) {
+                logger()->warning("FDW: {$appUser} can still write to {$fdwTableName} after the REVOKE");
+            }
+        } catch (Throwable $e) {
             logger()->warning("FDW: could not set permissions for {$appUser} on {$fdwTableName}: {$e->getMessage()}");
         }
     }

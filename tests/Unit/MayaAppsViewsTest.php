@@ -2,8 +2,12 @@
 
 declare(strict_types=1);
 
+use Illuminate\Support\Facades\DB;
 use Maya\Platform\Views\InvalidViewFile;
 use Maya\Platform\Views\MayaAppsViews;
+use Tests\Support\UsesPostgres;
+
+uses(UsesPostgres::class);
 
 // Contrato de los ficheros de vistas de maya_apps (D17): una sentencia CREATE OR REPLACE VIEW
 // maya_apps.<nombre> por fichero <nombre>.sql, con revisión opcional.
@@ -95,4 +99,23 @@ it('ships common views that all follow the contract', function (): void {
             ->and($view->sql)->not->toMatch('/\b(FROM|JOIN)\s+(?!public\.|maya_apps\.|LATERAL\b)[a-z_]+/i')
             ->and($view->sql)->not->toMatch('/\b(password|totp_secret|oauth_access_token)\b/');
     }
+});
+
+it('v_dms_team_members solo da los miembros activos', function (): void {
+    $this->setUpPostgres();
+    DB::unprepared(<<<'SQL'
+        CREATE SCHEMA maya_apps;
+        CREATE TABLE res_users (id int, oauth_uid text, active boolean);
+        CREATE TABLE maya_core_employee (id int, user_id int, create_date timestamp, write_date timestamp);
+        CREATE TABLE maya_core_employee_maya_core_team_rel (maya_core_employee_id int, maya_core_team_id int);
+        INSERT INTO res_users VALUES (1, 'activa', true), (2, 'de-baja', false), (3, 'sin-dato', null), (4, '', true);
+        INSERT INTO maya_core_employee (id, user_id) VALUES (1, 1), (2, 2), (3, 3), (4, 4);
+        INSERT INTO maya_core_employee_maya_core_team_rel VALUES (1, 7), (2, 7), (3, 7), (4, 7);
+        SQL);
+
+    $view = MayaAppsViews::fromFile(MayaAppsViews::commonPath().'/v_dms_team_members.sql', MayaAppsViews::COMMON_OWNER);
+    DB::unprepared($view->sql);
+
+    expect(DB::table('maya_apps.v_dms_team_members')->pluck('user_id')->all())->toBe(['activa'])
+        ->and($view->revision)->toBe(2);
 });

@@ -112,6 +112,10 @@ The following code sites are **exempt** from the mandatory repository-layer rule
 
 These exemptions are architectural and intentional; do not expand them without an explicit ADR.
 
+## Tests
+
+`composer test`. The tests that need a real PostgreSQL are skipped unless `TEST_PG_HOST` is set (with `TEST_PG_PORT`, `TEST_PG_USERNAME` and `TEST_PG_PASSWORD` of a superuser): each one creates and drops its own database and role. shared-profile-laravel uses the same variables.
+
 ## TypeScript / build notes
 PSR-4 autoload from `src/`. Service providers are registered via Laravel package discovery (no manual provider registration needed).
 

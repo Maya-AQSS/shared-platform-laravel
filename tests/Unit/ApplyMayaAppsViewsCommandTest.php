@@ -90,6 +90,24 @@ it('fails, before connecting, on an invalid file', function (): void {
     $this->artisan('maya:views', ['--path' => $dir])->assertExitCode(1);
 });
 
+it('fails, before connecting, when the views directory it is given does not exist', function (array $options, ?string $configured): void {
+    DB::shouldReceive('connection')->never();
+    config(['maya-views.path' => $configured]);
+
+    $this->artisan('maya:views', $options)
+        ->expectsOutputToContain('No existe el directorio de vistas /no/existe')
+        ->assertExitCode(1);
+})->with([
+    '--path' => [['--path' => '/no/existe', '--dry-run' => true], null],
+    'maya-views.path' => [['--dry-run' => true], '/no/existe'],
+]);
+
+it('accepts an app without its own views (no database/views)', function (): void {
+    app()->useDatabasePath('/no/existe');
+
+    $this->artisan('maya:views', ['--dry-run' => true])->assertExitCode(0);
+});
+
 it('reports a failed transaction and exits with an error', function (): void {
     $db = Mockery::mock(ConnectionInterface::class);
     $db->shouldReceive('transaction')->once()->andThrow(new RuntimeException('cannot change data type of view column "id"'));

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Maya\Platform\Console\Commands;
 
+use Illuminate\Console\Attributes\Description;
+use Illuminate\Console\Attributes\Signature;
 use Illuminate\Console\Command;
 use Illuminate\Database\Connection;
 use Illuminate\Support\Facades\DB;
@@ -20,16 +22,14 @@ use Illuminate\Support\Str;
  *
  * Restaurar: php artisan db:seed --class="Database\Seeders\Snapshot\DatabaseSnapshotSeeder"
  */
+#[Signature('db:generate-seeders
+    {--connection= : Conexión de BD a volcar (por defecto la default)}
+    {--path=Snapshot : Subcarpeta dentro de database/seeders donde escribir}
+    {--exclude=* : Tablas adicionales a excluir}
+    {--chunk=100 : Filas por sentencia insert}')]
+#[Description('Genera seeders a partir de los datos actuales de la base de datos (solo no-producción)')]
 class GenerateSeedersFromDatabase extends Command
 {
-    protected $signature = 'db:generate-seeders
-        {--connection= : Conexión de BD a volcar (por defecto la default)}
-        {--path=Snapshot : Subcarpeta dentro de database/seeders donde escribir}
-        {--exclude=* : Tablas adicionales a excluir}
-        {--chunk=100 : Filas por sentencia insert}';
-
-    protected $description = 'Genera seeders a partir de los datos actuales de la base de datos (solo no-producción)';
-
     /** Tablas de infraestructura que nunca forman parte del snapshot. */
     private const DEFAULT_EXCLUDES = [
         'migrations',
@@ -50,7 +50,16 @@ class GenerateSeedersFromDatabase extends Command
             return self::FAILURE;
         }
 
-        $connection = DB::connection($this->option('connection') ?: null);
+        $path = trim((string) $this->option('path'), '/');
+        // Es una carpeta que se sustituye entera y parte de un namespace: ni `/`, ni `..`, ni guiones.
+        if (preg_match('#^[A-Za-z_]\w*(/[A-Za-z_]\w*)*$#D', $path) !== 1) {
+            $this->error('--path tiene que ser una subcarpeta de database/seeders con nombre válido para un namespace (p. ej. Snapshot).');
+
+            return self::FAILURE;
+        }
+
+        $connectionName = $this->option('connection') ?: null;
+        $connection = DB::connection($connectionName);
 
         if ($connection->getDriverName() !== 'pgsql') {
             $this->error('Este comando solo soporta conexiones pgsql.');
@@ -67,26 +76,45 @@ class GenerateSeedersFromDatabase extends Command
             return self::SUCCESS;
         }
 
-        $path = trim((string) $this->option('path'), '/');
         $namespace = 'Database\\Seeders\\'.str_replace('/', '\\', $path);
         $dir = database_path('seeders/'.$path);
 
-        File::deleteDirectory($dir);
-        File::makeDirectory($dir, 0755, true);
+        if (File::isDirectory($dir) && ! File::isEmptyDirectory($dir) && ! File::exists($dir.'/DatabaseSnapshotSeeder.php')) {
+            $this->error("database/seeders/{$path} tiene ficheros que no ha generado este comando: usa otro --path.");
+
+            return self::FAILURE;
+        }
 
         $chunkSize = max(1, (int) $this->option('chunk'));
         $seeded = [];
+        // Se genera aparte y se cambia al final: si algo falla, el snapshot anterior sigue ahí.
+        $newDir = $dir.'.nuevo';
+        File::deleteDirectory($newDir);
+        File::makeDirectory($newDir, 0755, true);
 
-        foreach ($tables as $table) {
-            $rows = $this->dumpTableSeeder($connection, $table, $dir, $namespace, $chunkSize);
-            if ($rows > 0) {
-                $seeded[$table] = Str::studly($table).'TableSeeder';
+        try {
+            foreach ($tables as $table) {
+                $rows = $this->dumpTableSeeder($connection, $table, $newDir, $namespace, $chunkSize, $connectionName);
+                if ($rows > 0) {
+                    $seeded[$table] = Str::studly($table).'TableSeeder';
+                }
+                $this->line(sprintf('  %s %s (%d filas)', $rows > 0 ? '✔' : '·', $table, $rows));
             }
-            $this->line(sprintf('  %s %s (%d filas)', $rows > 0 ? '✔' : '·', $table, $rows));
+
+            $this->writeMasterSeeder($newDir, $namespace, $tables, $seeded, $connectionName);
+            $this->writeReadme($newDir, $namespace, $connection->getDatabaseName());
+        } catch (\Throwable $e) {
+            File::deleteDirectory($newDir);
+
+            throw $e;
         }
 
-        $this->writeMasterSeeder($dir, $namespace, $tables, $seeded);
-        $this->writeReadme($dir, $namespace, $connection->getDatabaseName());
+        File::deleteDirectory($dir);
+        if (! File::moveDirectory($newDir, $dir)) {
+            $this->error("No se pudo escribir en {$dir}: el volcado está en {$newDir}.");
+
+            return self::FAILURE;
+        }
 
         $this->info(sprintf(
             'Generados %d seeders de %d tablas en database/seeders/%s',
@@ -149,7 +177,7 @@ class GenerateSeedersFromDatabase extends Command
             ));
             if ($ready === []) {
                 $this->warn('Ciclo de FKs detectado en: '.implode(', ', $pending));
-                $ready = $pending; // Romper el ciclo: se insertan tal cual, en transacción.
+                $ready = $pending; // Se insertan tal cual: al restaurar, las FKs se comprueban al final.
             }
             $sorted = array_merge($sorted, $ready);
             $pending = array_values(array_diff($pending, $ready));
@@ -165,6 +193,7 @@ class GenerateSeedersFromDatabase extends Command
         string $dir,
         string $namespace,
         int $chunkSize,
+        ?string $connectionName,
     ): int {
         $class = Str::studly($table).'TableSeeder';
         $query = $connection->table($table);
@@ -180,7 +209,7 @@ class GenerateSeedersFromDatabase extends Command
             $chunk[] = array_map($this->exportValue(...), (array) $row);
             if (count($chunk) >= $chunkSize) {
                 $handle ??= $this->openSeederFile($dir, $namespace, $class);
-                $this->writeChunk($handle, $table, $chunk);
+                $this->writeChunk($handle, $table, $chunk, $connectionName);
                 $total += count($chunk);
                 $chunk = [];
             }
@@ -188,7 +217,7 @@ class GenerateSeedersFromDatabase extends Command
 
         if ($chunk !== []) {
             $handle ??= $this->openSeederFile($dir, $namespace, $class);
-            $this->writeChunk($handle, $table, $chunk);
+            $this->writeChunk($handle, $table, $chunk, $connectionName);
             $total += count($chunk);
         }
 
@@ -259,21 +288,21 @@ class GenerateSeedersFromDatabase extends Command
      * @param  resource  $handle
      * @param  list<array<string, mixed>>  $chunk
      */
-    private function writeChunk($handle, string $table, array $chunk): void
+    private function writeChunk($handle, string $table, array $chunk, ?string $connectionName): void
     {
+        // Sin sangrar: añadir espacios al principio de cada línea cambiaría los textos de varias líneas.
         $rows = var_export($chunk, true);
-        // var_export indenta con 2 espacios desde columna 0; reanclar al cuerpo del método.
-        $rows = preg_replace('/^/m', '        ', $rows);
 
-        fwrite($handle, "        DB::table('{$table}')->insert(\n{$rows}\n        );\n");
+        fwrite($handle, '        DB::connection('.var_export($connectionName, true).")->table('{$table}')->insert({$rows});\n");
     }
 
     /**
      * @param  list<string>  $tables  Todas las tablas del snapshot, en orden FK.
      * @param  array<string, string>  $seeded  tabla => clase, solo tablas con filas.
      */
-    private function writeMasterSeeder(string $dir, string $namespace, array $tables, array $seeded): void
+    private function writeMasterSeeder(string $dir, string $namespace, array $tables, array $seeded, ?string $connectionName): void
     {
+        $connection = var_export($connectionName, true);
         $tableList = implode("\n", array_map(
             fn (string $t): string => "        '{$t}',",
             $tables,
@@ -301,6 +330,9 @@ class GenerateSeedersFromDatabase extends Command
              */
             class DatabaseSnapshotSeeder extends Seeder
             {
+                /** Conexión que se volcó; null = la conexión por defecto. */
+                private const CONNECTION = {$connection};
+
                 /** Todas las tablas del snapshot, en orden de dependencias FK. */
                 private const TABLES = [
             {$tableList}
@@ -322,27 +354,71 @@ class GenerateSeedersFromDatabase extends Command
                         \$this->command?->warn("Tabla '{\$missing}' no existe en la BD destino; se omite.");
                     }
 
-                    DB::transaction(function () use (\$existing): void {
+                    DB::connection(self::CONNECTION)->transaction(function () use (\$existing): void {
                         \$this->truncateAll(\$existing);
+                        \$foreignKeys = \$this->deferForeignKeys();
                         \$this->call(array_values(array_intersect_key(
                             self::SEEDERS,
                             array_flip(\$existing),
                         )));
+                        \$this->restoreForeignKeys(\$foreignKeys);
                         \$this->resetSequences();
                     });
+                }
+
+                /**
+                 * Deja para el final la comprobación de las FKs: una fila puede apuntar a otra que
+                 * se inserta después (misma tabla o ciclo entre tablas).
+                 *
+                 * @return list<object>
+                 */
+                private function deferForeignKeys(): array
+                {
+                    \$foreignKeys = DB::connection(self::CONNECTION)->select(<<<'SQL'
+                        SELECT t.relname AS table_name, c.conname AS name
+                        FROM pg_constraint c
+                        JOIN pg_class t ON t.oid = c.conrelid
+                        WHERE c.contype = 'f' AND NOT c.condeferrable AND c.conparentid = 0
+                          AND t.relnamespace = current_schema()::regnamespace
+                        SQL);
+                    \$foreignKeys = array_values(array_filter(
+                        \$foreignKeys,
+                        static fn (object \$key): bool => in_array(\$key->table_name, self::TABLES, true),
+                    ));
+
+                    foreach (\$foreignKeys as \$key) {
+                        DB::connection(self::CONNECTION)->statement('ALTER TABLE "'.\$key->table_name.'" ALTER CONSTRAINT "'.\$key->name.'" DEFERRABLE INITIALLY DEFERRED');
+                    }
+
+                    return \$foreignKeys;
+                }
+
+                /** @param list<object> \$foreignKeys */
+                private function restoreForeignKeys(array \$foreignKeys): void
+                {
+                    DB::connection(self::CONNECTION)->statement('SET CONSTRAINTS ALL IMMEDIATE');
+
+                    foreach (\$foreignKeys as \$key) {
+                        DB::connection(self::CONNECTION)->statement('ALTER TABLE "'.\$key->table_name.'" ALTER CONSTRAINT "'.\$key->name.'" NOT DEFERRABLE');
+                    }
                 }
 
                 /** @return list<string> */
                 private function existingTables(): array
                 {
-                    \$names = array_column(DB::select(
+                    \$names = array_column(DB::connection(self::CONNECTION)->select(
                         'SELECT tablename FROM pg_tables WHERE schemaname = current_schema()',
                     ), 'tablename');
 
                     return array_values(array_intersect(self::TABLES, \$names));
                 }
 
-                /** @param list<string> \$tables */
+                /**
+                 * Sin CASCADE: vaciaría también las tablas que no están en el snapshot. Si alguna
+                 * apunta a estas, PostgreSQL falla y dice cuál.
+                 *
+                 * @param list<string> \$tables
+                 */
                 private function truncateAll(array \$tables): void
                 {
                     \$quoted = implode(', ', array_map(
@@ -350,13 +426,13 @@ class GenerateSeedersFromDatabase extends Command
                         \$tables,
                     ));
 
-                    DB::statement('TRUNCATE TABLE '.\$quoted.' RESTART IDENTITY CASCADE');
+                    DB::connection(self::CONNECTION)->statement('TRUNCATE TABLE '.\$quoted.' RESTART IDENTITY');
                 }
 
                 /** Deja cada secuencia serial/identity apuntando a MAX(col)+1. */
                 private function resetSequences(): void
                 {
-                    \$columns = DB::select(<<<'SQL'
+                    \$columns = DB::connection(self::CONNECTION)->select(<<<'SQL'
                         SELECT table_name, column_name
                         FROM information_schema.columns
                         WHERE table_schema = current_schema()
@@ -368,7 +444,7 @@ class GenerateSeedersFromDatabase extends Command
                             continue;
                         }
 
-                        DB::statement(sprintf(
+                        DB::connection(self::CONNECTION)->statement(sprintf(
                             'SELECT setval(pg_get_serial_sequence(\'%1\$s\', \'%2\$s\'), (SELECT COALESCE(MAX("%2\$s"), 0) FROM "%1\$s") + 1, false)',
                             \$column->table_name,
                             \$column->column_name,

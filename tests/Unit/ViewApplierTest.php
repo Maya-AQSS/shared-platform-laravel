@@ -3,9 +3,14 @@
 declare(strict_types=1);
 
 use Illuminate\Database\ConnectionInterface;
+use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\DB;
 use Maya\Platform\Views\InvalidViewFile;
 use Maya\Platform\Views\ViewApplier;
 use Maya\Platform\Views\ViewDefinition;
+use Tests\Support\UsesPostgres;
+
+uses(UsesPostgres::class);
 
 // Sin PostgreSQL: una conexión falsa registra lo que se le manda, en orden.
 
@@ -63,6 +68,7 @@ it('applies every view in one transaction: create, comment and grant to the read
             'BEGIN',
             "SET LOCAL lock_timeout = '15s'",
             'SET LOCAL search_path = pg_catalog, pg_temp',
+            "SELECT pg_advisory_xact_lock(hashtext('maya:views'))",
             'SELECT existentes maya_apps',
             'CREATE OR REPLACE VIEW maya_apps.v_a AS SELECT 1',
             "COMMENT ON VIEW maya_apps.v_a IS 'maya:views owner=maya_platform revision=1'",
@@ -122,4 +128,18 @@ it('parses its own markers and ignores other comments', function (): void {
     expect(ViewApplier::parseMarker(ViewApplier::marker('Log Management', 7)))->toBe(['owner' => 'Log Management', 'revision' => 7])
         ->and(ViewApplier::parseMarker('vista de maya_infra'))->toBe(['owner' => null, 'revision' => null])
         ->and(ViewApplier::parseMarker(null))->toBe(['owner' => null, 'revision' => null]);
+});
+
+it('espera a que acabe otro maya:views antes de leer las revisiones', function (): void {
+    $this->setUpPostgres();
+    DB::statement('CREATE SCHEMA maya_apps');
+    $applier = new ViewApplier(DB::connection('pgsql'), $this->pgAppRole, '100ms');
+    $other = DB::connection('pgsql_app');
+    $other->beginTransaction();
+    $other->statement("SELECT pg_advisory_xact_lock(hashtext('maya:views'))");
+
+    expect(fn () => $applier->apply([viewDef('v_a')]))->toThrow(QueryException::class, 'lock timeout');
+
+    $other->rollBack();
+    expect($applier->apply([viewDef('v_a')])['applied'])->toBe(['v_a']);
 });
